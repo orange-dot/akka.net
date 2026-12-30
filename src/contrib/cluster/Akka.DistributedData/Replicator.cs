@@ -1410,6 +1410,10 @@ namespace Akka.DistributedData
             }
         }
 
+        // Must filter by unique address. The set is sorted by up-number, so Remove can miss the entry when that has changed.
+        private ImmutableSortedSet<Member> MembersByAgeWithout(Member member) =>
+            _membersByAge.Where(m => !m.UniqueAddress.Equals(member.UniqueAddress)).ToImmutableSortedSet(Member.AgeOrdering);
+
         private void ReceiveMemberUp(Member m)
         {
             if (MatchingRole(m))
@@ -1421,7 +1425,7 @@ namespace Akka.DistributedData
                     _weaklyUpNodes = _weaklyUpNodes.Remove(m.UniqueAddress);
                     _joiningNodes = _joiningNodes.Remove(m.UniqueAddress);
                     if (_settings.PreferOldest)
-                        _membersByAge = _membersByAge.Add(m);
+                        _membersByAge = MembersByAgeWithout(m).Add(m);
                 }
             }
         }
@@ -1454,7 +1458,7 @@ namespace Akka.DistributedData
                 _removedNodes = _removedNodes.SetItem(node, _allReachableClockTime);
                 _unreachable = _unreachable.Remove(node);
                 if (_settings.PreferOldest)
-                    _membersByAge = _membersByAge.Remove(m);
+                    _membersByAge = MembersByAgeWithout(m);
                 _deltaPropagationSelector.CleanupRemovedNode(m.Address);
             }
         }

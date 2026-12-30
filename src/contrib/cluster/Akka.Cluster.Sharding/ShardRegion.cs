@@ -1429,7 +1429,7 @@ namespace Akka.Cluster.Sharding
                     if (m.UniqueAddress == _cluster.SelfUniqueAddress)
                         Context.Stop(Self);
                     else if (MatchingRole(m))
-                        ChangeMembers(_membersByAge.Remove(m));
+                        ChangeMembers(MembersByAgeWithout(m));
                 }
                     break;
 
@@ -1450,12 +1450,16 @@ namespace Akka.Cluster.Sharding
             }
         }
 
+        // Must filter by unique address. The set is sorted by up-number, so Remove can miss the entry when that has changed.
+        private ImmutableSortedSet<Member> MembersByAgeWithout(Member member) =>
+            _membersByAge.Where(m => !m.UniqueAddress.Equals(member.UniqueAddress)).ToImmutableSortedSet(Member.AgeOrdering);
+
         private void AddMember(Member m)
         {
             if (MatchingRole(m) && MemberStatusOfInterest.Contains(m.Status))
             {
                 // replace, it's possible that the status, or upNumber is changed
-                ChangeMembers(_membersByAge.Remove(m).Add(m));
+                ChangeMembers(MembersByAgeWithout(m).Add(m));
             }
         }
 
