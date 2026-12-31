@@ -179,9 +179,15 @@ namespace Akka.Cluster.Tools.Singleton
         /// </summary>
         public ImmutableList<UniqueAddress> Oldest { get; }
 
-        public YoungerData(ImmutableList<UniqueAddress> oldest)
+        /// <summary>
+        /// The node that got the singleton from this node, when this node handed over and stayed in the cluster.
+        /// </summary>
+        public UniqueAddress? HandedOverTo { get; }
+
+        public YoungerData(ImmutableList<UniqueAddress> oldest, UniqueAddress? handedOverTo = null)
         {
             Oldest = oldest;
+            HandedOverTo = handedOverTo;
         }
     }
 
@@ -248,10 +254,16 @@ namespace Akka.Cluster.Tools.Singleton
         /// </remarks>
         public UniqueAddress? NewOldest { get; }
 
-        public WasOldestData(IActorRef? singleton, UniqueAddress? newOldest)
+        /// <summary>
+        /// The nodes that this node offered the singleton to before <see cref="NewOldest"/> replaced them as the oldest.
+        /// </summary>
+        public ImmutableList<UniqueAddress> ReplacedOldest { get; }
+
+        public WasOldestData(IActorRef? singleton, UniqueAddress? newOldest, ImmutableList<UniqueAddress>? replacedOldest = null)
         {
             Singleton = singleton;
             NewOldest = newOldest;
+            ReplacedOldest = replacedOldest ?? ImmutableList<UniqueAddress>.Empty;
         }
     }
 
@@ -274,10 +286,16 @@ namespace Akka.Cluster.Tools.Singleton
         /// </remarks>
         public IActorRef? HandOverTo { get; }
 
-        public HandingOverData(IActorRef singleton, IActorRef? handOverTo)
+        /// <summary>
+        /// The new oldest node, when this node learned about it during the hand-over.
+        /// </summary>
+        public UniqueAddress? NewOldest { get; }
+
+        public HandingOverData(IActorRef singleton, IActorRef? handOverTo, UniqueAddress? newOldest = null)
         {
             Singleton = singleton;
             HandOverTo = handOverTo;
+            NewOldest = newOldest;
         }
     }
 
@@ -731,6 +749,17 @@ namespace Akka.Cluster.Tools.Singleton
             return Context.ActorSelection(Self.Path.ToStringWithAddress(at));
         }
 
+        // The oldest node that can still take over the singleton, so not one that is Exiting or Down
+        private UniqueAddress? CurrentOldest()
+        {
+            return _cluster.State.Members
+                .Where(m => m.Status is MemberStatus.Up or MemberStatus.Leaving &&
+                            (string.IsNullOrEmpty(_settings.Role) || m.HasRole(_settings.Role)))
+                .OrderBy(m => m, Member.AgeOrdering)
+                .Select(m => m.UniqueAddress)
+                .FirstOrDefault();
+        }
+
         private void GetNextOldestChanged()
         {
             if (!_oldestChangedReceived) return;
@@ -804,12 +833,22 @@ namespace Akka.Cluster.Tools.Singleton
             }
         }
 
-        private State<ClusterSingletonState, IClusterSingletonData> HandleHandOverDone(IActorRef? handOverTo)
+        private State<ClusterSingletonState, IClusterSingletonData> HandleHandOverDone(IActorRef? handOverTo,
+            UniqueAddress? newOldest = null)
         {
-            var newOldest = handOverTo?.Path.Address;
-            Log.Info("Singleton terminated, hand-over done [{0} -> {1}]", _cluster.SelfAddress, newOldest);
+            var handOverToAddress = handOverTo?.Path.Address;
+            Log.Info("Singleton terminated, hand-over done [{0} -> {1}]", _cluster.SelfAddress, handOverToAddress);
             handOverTo?.Tell(HandOverDone.Instance);
-            _memberExitingProgress.TrySetResult(Done.Instance);
+
+            // A node can also hand over and stay in the cluster, e.g. when up-numbers changed while the cluster was forming.
+            // Its exit must then still wait for the hand-over of a singleton that it may run later.
+            // Removed isn't in the list, because SelfMember also has that status when the read view doesn't know this node yet.
+            // After a real removal this actor stops.
+            var isLeaving = _selfExited || _cluster.IsTerminated || _cluster.SelfMember.Status
+                is MemberStatus.Leaving or MemberStatus.Exiting or MemberStatus.Down;
+            if (isLeaving)
+                _memberExitingProgress.TrySetResult(Done.Instance);
+
             if (_removed.ContainsKey(_cluster.SelfUniqueAddress))
             {
                 Log.Info("Self removed, stopping ClusterSingletonManager");
@@ -821,7 +860,20 @@ namespace Akka.Cluster.Tools.Singleton
                 return GoTo(ClusterSingletonState.Younger).Using(new YoungerData(ImmutableList<UniqueAddress>.Empty));
             }
 
-            return GoTo(ClusterSingletonState.End).Using(EndData.Instance);
+            if (isLeaving)
+                return GoTo(ClusterSingletonState.End).Using(EndData.Instance);
+
+            // Staying in the cluster, so this node can become the oldest again. The node that has the singleton now must be
+            // among the older nodes, otherwise a second instance could be started without asking that node to hand over.
+            var handedOverTo = _cluster.State.Members
+                .Where(m => m.Address.Equals(handOverToAddress))
+                .Select(m => m.UniqueAddress)
+                .FirstOrDefault();
+            var olderNodes = handedOverTo != null ? ImmutableList.Create(handedOverTo) : ImmutableList<UniqueAddress>.Empty;
+            if (newOldest != null && !newOldest.Equals(_selfUniqueAddress) && !olderNodes.Contains(newOldest))
+                olderNodes = olderNodes.Insert(0, newOldest);
+
+            return GoTo(ClusterSingletonState.Younger).Using(new YoungerData(olderNodes, handedOverTo));
         }
 
         private State<ClusterSingletonState, IClusterSingletonData> GoToHandingOver(IActorRef? singleton,
@@ -923,7 +975,7 @@ namespace Akka.Cluster.Tools.Singleton
                             _ => youngerData.Oldest
                         };
 
-                        return Stay().Using(new YoungerData(newOldest));
+                        return Stay().Using(new YoungerData(newOldest, youngerData.HandedOverTo));
                     }
                     case MemberDowned memberDowned
                         when memberDowned.Member.UniqueAddress.Equals(_cluster.SelfUniqueAddress):
@@ -943,7 +995,8 @@ namespace Akka.Cluster.Tools.Singleton
                         AddRemoved(removed.Member.UniqueAddress);
                         // transition when OldestChanged
                         return Stay()
-                            .Using(new YoungerData(data.Oldest.FindAll(u => !u.Equals(removed.Member.UniqueAddress))));
+                            .Using(new YoungerData(data.Oldest.FindAll(u => !u.Equals(removed.Member.UniqueAddress)),
+                                removed.Member.UniqueAddress.Equals(data.HandedOverTo) ? null : data.HandedOverTo));
                     }
                     case HandOverToMe:
                     {
@@ -952,6 +1005,13 @@ namespace Akka.Cluster.Tools.Singleton
                         {
                             Log.Info("Ignoring HandOverToMe in Younger from [{0}] because self is [{1}].",
                                 Sender.Path.Address, selfStatus);
+                        }
+                        else if (e.StateData is YoungerData { HandedOverTo: { } handedOverTo } &&
+                                 !handedOverTo.Address.Equals(Sender.Path.Address))
+                        {
+                            // That node may still run the singleton, so this one can't confirm that it has been stopped.
+                            Log.Info("Ignoring HandOverToMe in Younger from [{0}] because this node handed over to [{1}].",
+                                Sender.Path.Address, handedOverTo.Address);
                         }
                         else
                         {
@@ -1227,6 +1287,18 @@ namespace Akka.Cluster.Tools.Singleton
 
                         if (takeOverRetry.Count <= _maxTakeOverRetries)
                         {
+                            // The node that was the oldest when this one stopped being the oldest may have been replaced
+                            // since then. It ignores the request, and this singleton would keep running next to the other.
+                            var currentOldest = CurrentOldest();
+                            if (wasOldestData.NewOldest != null && currentOldest != null &&
+                                !currentOldest.Equals(_selfUniqueAddress) && !currentOldest.Equals(wasOldestData.NewOldest))
+                            {
+                                Log.Info("New oldest is [{0}] instead of [{1}]", currentOldest.Address,
+                                    wasOldestData.NewOldest.Address);
+                                wasOldestData = new WasOldestData(wasOldestData.Singleton, currentOldest,
+                                    wasOldestData.ReplacedOldest.Add(wasOldestData.NewOldest));
+                            }
+
                             if (_maxTakeOverRetries - takeOverRetry.Count <= 3)
                                 Log.Info("Retry [{0}], sending TakeOverFromMe to [{1}]", takeOverRetry.Count,
                                     wasOldestData.NewOldest?.Address);
@@ -1239,7 +1311,7 @@ namespace Akka.Cluster.Tools.Singleton
 
                             SetTimer(TakeOverRetryTimer, new TakeOverRetry(takeOverRetry.Count + 1),
                                 _settings.HandOverRetryInterval, false);
-                            return Stay();
+                            return Stay().Using(wasOldestData);
                         }
 
                         throw new ClusterSingletonManagerIsStuckException(
@@ -1252,9 +1324,11 @@ namespace Akka.Cluster.Tools.Singleton
                         Log.Info("Self removed, stopping ClusterSingletonManager");
                         return Stop();
                     case MemberRemoved removed when e.StateData is WasOldestData data
-                                                    && data.NewOldest != null
                                                     && !_selfExited
-                                                    && removed.Member.UniqueAddress.Equals(data.NewOldest):
+                                                    && (removed.Member.UniqueAddress.Equals(data.NewOldest) ||
+                                                        data.ReplacedOldest.Contains(removed.Member.UniqueAddress)):
+                        // The next oldest node starts the singleton when the removal margin has passed, and it may not know
+                        // that this node has it. That also holds for a removed node that wasn't the oldest any more.
                         AddRemoved(removed.Member.UniqueAddress);
                         return GoToHandingOver(data.Singleton, null);
                     case MemberRemoved:
@@ -1263,7 +1337,7 @@ namespace Akka.Cluster.Tools.Singleton
                         when e.StateData is WasOldestData oldestData
                              && t.ActorRef.Equals(oldestData.Singleton):
                         Log.Info("Singleton actor [{0}] was terminated", oldestData.Singleton.Path);
-                        return Stay().Using(new WasOldestData(null, oldestData.NewOldest));
+                        return Stay().Using(new WasOldestData(null, oldestData.NewOldest, oldestData.ReplacedOldest));
                     case SelfExiting:
                         SelfMemberExited();
                         // complete _memberExitingProgress when HandOverDone
@@ -1294,7 +1368,11 @@ namespace Akka.Cluster.Tools.Singleton
                     case Terminated terminated
                         when e.StateData is HandingOverData handingOverData
                              && terminated.ActorRef.Equals(handingOverData.Singleton):
-                        return HandleHandOverDone(handingOverData.HandOverTo);
+                        return HandleHandOverDone(handingOverData.HandOverTo, handingOverData.NewOldest);
+                    case OldestChangedBuffer.OldestChanged oldestChanged when e.StateData is HandingOverData data:
+                        // HandOverToMe can arrive before this node sees that it isn't the oldest any more
+                        _oldestChangedReceived = true;
+                        return Stay().Using(new HandingOverData(data.Singleton, data.HandOverTo, oldestChanged.NewOldest));
                     case HandOverToMe
                         when e.StateData is HandingOverData d
                              && Sender.Equals(d.HandOverTo):
