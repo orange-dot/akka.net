@@ -433,6 +433,10 @@ namespace Akka.Cluster.Sharding
         // shards that were handed off, and until when a ShardHome that names this region is treated as outdated
         private readonly Dictionary<ShardId, TimeSpan> _handedOff = new();
 
+        // The coordinators that have answered this region or placed a shard here, as long as they run. Usually there is one,
+        // but two can overlap while a cluster forms, and neither of them knows where the other one places a shard.
+        private readonly HashSet<IActorRef> _knownCoordinators = new();
+
         private IActorRef? _coordinator;
         private int _retryCount;
         private readonly TimeSpan _retryInterval;
@@ -1162,6 +1166,7 @@ namespace Akka.Cluster.Sharding
                     {
                         var shard = hs.Shard;
                         _log.Debug("{0}: Host shard [{1}]", _typeName, shard);
+                        WatchCoordinator(Sender);
                         _handedOff.Remove(shard);
                         _regionByShard[shard] = Self;
                         UpdateRegionShards(Self, shard);
@@ -1192,6 +1197,15 @@ namespace Akka.Cluster.Sharding
                     {
                         if (region.Equals(Self) && !home.Ref.Equals(Self))
                         {
+                            if (_coordinator == null || _knownCoordinators.Count > 1)
+                            {
+                                // Two coordinators have placed the shard, each on its own. This region registers again when
+                                // one of them has stopped, and the one that remains then decides which copy has to stop.
+                                _log.Warning("{0}: Shard [{1}] runs here, but its home is [{2}]. Keeping it until the next registration.",
+                                    _typeName, home.Shard, home.Ref);
+                                break;
+                            }
+
                             // should not happen, inconsistency between ShardRegion and ShardCoordinator
                             throw new IllegalStateException(
                                 $"{_typeName}: Unexpected change of shard [{home.Shard}] from self to [{home.Ref}]");
@@ -1216,7 +1230,7 @@ namespace Akka.Cluster.Sharding
                     break;
                 case ShardCoordinator.RegisterAck ra:
                     _coordinator = ra.Coordinator;
-                    Context.Watch(_coordinator);
+                    WatchCoordinator(_coordinator);
                     FinishRegistration();
                     TryRequestShardBufferHomes();
                     break;
@@ -1275,6 +1289,12 @@ namespace Akka.Cluster.Sharding
                     Unhandled(message);
                     break;
             }
+        }
+
+        private void WatchCoordinator(IActorRef coordinator)
+        {
+            if (_knownCoordinators.Add(coordinator))
+                Context.Watch(coordinator);
         }
 
         private void RemoveShardHome(ShardId shard, IActorRef regionRef)
@@ -1468,8 +1488,10 @@ namespace Akka.Cluster.Sharding
 
         private void HandleTerminated(Terminated terminated)
         {
-            if (_coordinator != null && _coordinator.Equals(terminated.ActorRef))
+            if (_knownCoordinators.Remove(terminated.ActorRef))
             {
+                // Register again even if this region has already moved to another coordinator, because that one doesn't know
+                // about a shard that the stopped one placed here after the last registration.
                 _coordinator = null;
                 StartRegistration();
             }

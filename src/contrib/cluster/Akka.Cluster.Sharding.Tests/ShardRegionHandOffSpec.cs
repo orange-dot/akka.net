@@ -122,7 +122,8 @@ namespace Akka.Cluster.Sharding.Tests
         private async Task<(IActorRef Region, IActorRef Entity)> StartRegionAsync(
             CancellationToken cancellationToken,
             ClusterShardingSettings? settings = null,
-            bool failOnStop = false)
+            bool failOnStop = false,
+            TestProbe? placedBy = null)
         {
             var cluster = Cluster.Get(Sys);
             await cluster.JoinAsync(cluster.SelfAddress, cancellationToken);
@@ -142,8 +143,9 @@ namespace Akka.Cluster.Sharding.Tests
             await _coordinator.ExpectMsgAsync<ShardCoordinator.Register>(TimeSpan.FromSeconds(5), cancellationToken: cancellationToken);
             region.Tell(new ShardCoordinator.RegisterAck(_coordinator.Ref), _coordinator.Ref);
 
-            region.Tell(new ShardCoordinator.HostShard(ShardId), _coordinator.Ref);
-            await _coordinator.FishForMessageAsync(m => m is ShardCoordinator.ShardStarted, TimeSpan.FromSeconds(5),
+            placedBy ??= _coordinator;
+            region.Tell(new ShardCoordinator.HostShard(ShardId), placedBy.Ref);
+            await placedBy.FishForMessageAsync(m => m is ShardCoordinator.ShardStarted, TimeSpan.FromSeconds(5),
                 cancellationToken: cancellationToken);
             region.Tell(new Envelope("e", "first"), _client.Ref);
             await _client.ExpectMsgAsync("ack-first", TimeSpan.FromSeconds(5), cancellationToken: cancellationToken);
@@ -178,12 +180,18 @@ namespace Akka.Cluster.Sharding.Tests
         }
 
         /// <summary>
-        /// Stops the coordinator that the region knows, and returns what the region sends to register again.
+        /// Stops a coordinator that the region knows, by default the current one, and returns what the region sends to
+        /// register again.
         /// </summary>
-        private async Task<ShardCoordinator.Register> RegisterAgainAsync(IActorRef region, CancellationToken cancellationToken)
+        private async Task<ShardCoordinator.Register> RegisterAgainAsync(IActorRef region, CancellationToken cancellationToken,
+            TestProbe? previous = null)
         {
-            var previous = CreateTestProbe();
-            region.Tell(new ShardCoordinator.RegisterAck(previous.Ref), previous.Ref);
+            if (previous == null)
+            {
+                previous = CreateTestProbe();
+                region.Tell(new ShardCoordinator.RegisterAck(previous.Ref), previous.Ref);
+            }
+
             await AwaitRegionAsync(region, cancellationToken);
             while (_coordinator.HasMessages)
                 await _coordinator.ReceiveOneAsync(TimeSpan.Zero, cancellationToken);
@@ -372,6 +380,70 @@ namespace Akka.Cluster.Sharding.Tests
 
             region.Tell(new ShardCoordinator.BeginHandOff(ShardId), _coordinator.Ref);
             (await RegisterAgainAsync(region, cancellationToken)).Shards.Should().BeEmpty("the region is no longer the home");
+        }
+
+        [Fact(DisplayName = "Should_KeepTheShardAndReportIt_When_ACoordinatorOtherThanItsOwnHasPlacedIt")]
+        public async Task Should_KeepTheShardAndReportIt_When_ACoordinatorOtherThanItsOwnHasPlacedIt()
+        {
+            // two coordinators can overlap while a cluster forms, and the region has already moved to the new one
+            var cancellationToken = TestContext.Current.CancellationToken;
+            var oldCoordinator = CreateTestProbe();
+            var (region, entity) = await StartRegionAsync(cancellationToken, placedBy: oldCoordinator);
+
+            // the region has asked its own coordinator for the home before the old one placed the shard
+            await AssertKeepsTheShardAsync("second");
+            (await RegisterAgainAsync(region, cancellationToken, oldCoordinator)).Shards.Should().BeEquivalentTo(new[] { ShardId });
+            await AssertKeepsTheShardAsync("third"); // the answer can also arrive after the old one has stopped
+
+            async Task AssertKeepsTheShardAsync(string message)
+            {
+                region.Tell(new ShardCoordinator.ShardHome(ShardId, CreateTestProbe().Ref), _coordinator.Ref);
+                region.Tell(new Envelope("e", message), _client.Ref);
+                await _client.ExpectMsgAsync("ack-" + message, TimeSpan.FromSeconds(5), cancellationToken: cancellationToken);
+                _client.LastSender.Should().Be(entity, "the region hasn't restarted");
+            }
+        }
+
+        [Fact(DisplayName = "Should_RunAnEntityOnce_When_TheOldCoordinatorPlacesItsShardOnARegionThatHasMoved")]
+        public async Task Should_RunAnEntityOnce_When_TheOldCoordinatorPlacesItsShardOnARegionThatHasMoved()
+        {
+            var cancellationToken = TestContext.Current.CancellationToken;
+            var cluster = Cluster.Get(Sys);
+            await cluster.JoinAsync(cluster.SelfAddress, cancellationToken);
+            var settings = ClusterShardingSettings.Create(Sys);
+            var newCoordinator = Sys.ActorOf(DDataShardCoordinator.Props("hand-off", settings, new RebalanceOnDemandStrategy(),
+                DistributedData.DistributedData.Get(Sys).Replicator, majorityMinCap: 0, rememberEntitiesStoreProvider: null!));
+
+            // the new coordinator has the shard in the first region, and the second one has registered there, too
+            var home = StartRegion();
+            home.Tell(new Envelope("e", "first"), _client.Ref);
+            await _client.ExpectMsgAsync("ack-first", TimeSpan.FromSeconds(10), cancellationToken: cancellationToken);
+            var entity = _client.LastSender;
+            var region = StartRegion();
+            await AwaitAssertAsync(async () =>
+            {
+                var status = await region.Ask<ShardRegionStatus>(GetShardRegionStatus.Instance, TimeSpan.FromSeconds(1), cancellationToken);
+                status.RegisteredWithCoordinator.Should().BeTrue();
+            }, TimeSpan.FromSeconds(10), cancellationToken: cancellationToken);
+
+            // the old coordinator still runs, and gets a request for the shard from a region that hasn't moved yet
+            var oldCoordinator = CreateTestProbe();
+            region.Tell(new ShardCoordinator.HostShard(ShardId), oldCoordinator.Ref);
+            region.Tell(new Envelope("e", "second"), _client.Ref);
+            await _client.ExpectMsgAsync("ack-second", TimeSpan.FromSeconds(5), cancellationToken: cancellationToken);
+            var copy = _client.LastSender;
+            copy.Should().NotBe(entity);
+
+            await WatchAsync(copy);
+            Sys.Stop(oldCoordinator.Ref);
+            await ExpectTerminatedAsync(copy, TimeSpan.FromSeconds(10), cancellationToken: cancellationToken);
+            region.Tell(new Envelope("e", "third"), _client.Ref);
+            await _client.ExpectMsgAsync("ack-third", TimeSpan.FromSeconds(5), cancellationToken: cancellationToken);
+            _client.LastSender.Should().Be(entity);
+
+            IActorRef StartRegion() => Sys.ActorOf(ShardRegion.Props("hand-off",
+                _ => Props.Create(() => new SlowStoppingEntity(ActorRefs.Nobody, false)), settings,
+                newCoordinator.Path.ToStringWithoutAddress(), new MessageExtractor(), PoisonPill.Instance, null));
         }
 
         [Fact(DisplayName = "Should_AnswerEveryHandOff_When_ItWasRequestedAgainWhileTheShardWasStopping")]
