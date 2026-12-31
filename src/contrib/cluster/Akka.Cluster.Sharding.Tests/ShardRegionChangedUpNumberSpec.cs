@@ -49,12 +49,47 @@ namespace Akka.Cluster.Sharding.Tests
         {
         }
 
-        [Fact(DisplayName = "ShardRegion should not look for the coordinator on a member that left after its up-number changed")]
-        public async Task Should_register_at_the_oldest_member_When_a_removed_member_had_changed_its_up_number()
+        // The new up-number arrives with a MemberUp, or together with the removal when both changed in one gossip.
+        [Theory(DisplayName = "ShardRegion should not look for the coordinator on a member that left after its up-number changed")]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Should_register_at_the_oldest_member_When_a_removed_member_had_changed_its_up_number(bool upNumberSeenBefore)
         {
             var (a, b, c) = (Peer(1, 5), Peer(2, 3), Peer(3, 4));
             var self = CreateMember(Cluster.Get(Sys).SelfUniqueAddress, 10);
             var coordinator = CreateTestProbe();
+            var region = await StartRegionAsync(coordinator);
+
+            foreach (var member in new[] { b, c, a, self })
+                region.Tell(new ClusterEvent.MemberUp(member));
+            var changed = a.CopyUp(2);
+            if (upNumberSeenBefore)
+                region.Tell(new ClusterEvent.MemberUp(changed));
+            foreach (var member in new[] { changed, b, c })
+                region.Tell(new ClusterEvent.MemberRemoved(member.Copy(MemberStatus.Down).Copy(MemberStatus.Removed), MemberStatus.Down));
+
+            // this node is the only one left, so the region must register here
+            await coordinator.ExpectMsgAsync<ShardCoordinator.Register>(Timeout);
+        }
+
+        [Fact(DisplayName = "ShardRegion should not look for the coordinator on a leaving member whose up-number grew")]
+        public async Task Should_register_at_the_oldest_member_When_a_leaving_member_has_a_higher_up_number()
+        {
+            // When gossips are merged, Leaving wins over Up. The up-number can be higher then.
+            var (a, b) = (Peer(1, 2), Peer(2, 4));
+            var self = CreateMember(Cluster.Get(Sys).SelfUniqueAddress, 3);
+            var coordinator = CreateTestProbe();
+            var region = await StartRegionAsync(coordinator);
+
+            foreach (var member in new[] { a, self, b })
+                region.Tell(new ClusterEvent.MemberUp(member));
+            region.Tell(new ClusterEvent.MemberLeft(a.CopyUp(5).Copy(MemberStatus.Leaving)));
+
+            await coordinator.ExpectMsgAsync<ShardCoordinator.Register>(Timeout);
+        }
+
+        private async Task<IActorRef> StartRegionAsync(TestProbe coordinator)
+        {
             var region = Sys.ActorOf(ShardRegion.Props(
                 "changed-up-number",
                 _ => Props.Empty,
@@ -64,16 +99,7 @@ namespace Akka.Cluster.Sharding.Tests
                 PoisonPill.Instance,
                 null));
             await AwaitSubscribedAsync(region);
-
-            foreach (var member in new[] { b, c, a, self })
-                region.Tell(new ClusterEvent.MemberUp(member));
-            var changed = a.CopyUp(2);
-            region.Tell(new ClusterEvent.MemberUp(changed));
-            foreach (var member in new[] { changed, b, c })
-                region.Tell(new ClusterEvent.MemberRemoved(member.Copy(MemberStatus.Down).Copy(MemberStatus.Removed), MemberStatus.Down));
-
-            // this node is the only one left, so the region must register here
-            await coordinator.ExpectMsgAsync<ShardCoordinator.Register>(Timeout);
+            return region;
         }
 
         /// <summary>

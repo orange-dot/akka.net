@@ -252,11 +252,14 @@ namespace Akka.DistributedData.Tests
             }
         }
 
-        [Fact(DisplayName = "Should_ReadFromRemainingNodes_When_ARemovedNodeHadChangedItsUpNumber")]
-        public async Task Should_ReadFromRemainingNodes_When_ARemovedNodeHadChangedItsUpNumber()
+        [Theory(DisplayName = "Should_ReadFromRemainingNodes_When_ARemovedNodeHadChangedItsUpNumber")]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Should_ReadFromRemainingNodes_When_ARemovedNodeHadChangedItsUpNumber(bool upNumberSeenBefore)
         {
             // See https://github.com/akkadotnet/akka.net/issues/8585. With prefer-oldest the nodes are sorted by age, and
-            // the up-number of a member can change while a cluster forms.
+            // the up-number of a member can change while a cluster forms. The new one arrives with a MemberUp, or together
+            // with the removal when both changed in one gossip.
             const string name = "changed-up-number";
             var peer = CreatePeer();
             try
@@ -277,7 +280,8 @@ namespace Akka.DistributedData.Tests
                 foreach (var member in new[] { remote, b, c, a })
                     probe.Send(localReplica, new ClusterEvent.MemberUp(member));
                 var changed = a.CopyUp(2);
-                probe.Send(localReplica, new ClusterEvent.MemberUp(changed));
+                if (upNumberSeenBefore)
+                    probe.Send(localReplica, new ClusterEvent.MemberUp(changed));
                 foreach (var member in new[] { changed, b, c })
                     probe.Send(localReplica, new ClusterEvent.MemberRemoved(
                         member.Copy(MemberStatus.Down).Copy(MemberStatus.Removed), MemberStatus.Down));

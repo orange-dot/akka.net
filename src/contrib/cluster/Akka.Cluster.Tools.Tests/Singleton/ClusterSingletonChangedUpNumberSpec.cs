@@ -42,8 +42,11 @@ namespace Akka.Cluster.Tools.Tests.Singleton
         {
         }
 
-        [Fact(DisplayName = "OldestChangedBuffer should forget a member that leaves after its up-number changed")]
-        public async Task Should_not_report_removed_member_as_oldest_When_its_up_number_changed()
+        // The new up-number arrives with a MemberUp, or together with the removal when both changed in one gossip.
+        [Theory(DisplayName = "OldestChangedBuffer should forget a member that leaves after its up-number changed")]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Should_not_report_removed_member_as_oldest_When_its_up_number_changed(bool upNumberSeenBefore)
         {
             var (a, b, c) = (Peer(1, 5), Peer(2, 3), Peer(3, 4));
             var parent = CreateTestProbe();
@@ -63,19 +66,47 @@ namespace Akka.Cluster.Tools.Tests.Singleton
             await ExpectOldestAsync(b);
 
             var changed = a.CopyUp(2);
-            buffer.Tell(new ClusterEvent.MemberUp(changed));
-            await ExpectOldestAsync(a);
+            if (upNumberSeenBefore)
+            {
+                buffer.Tell(new ClusterEvent.MemberUp(changed));
+                await ExpectOldestAsync(a);
+                buffer.Tell(Removed(changed));
+                await ExpectOldestAsync(b);
+            }
+            else
+            {
+                buffer.Tell(Removed(changed));
+            }
 
-            buffer.Tell(Removed(changed));
-            await ExpectOldestAsync(b);
             buffer.Tell(Removed(b));
             await ExpectOldestAsync(c);
             buffer.Tell(Removed(c));
             await ExpectOldestAsync(null);
         }
 
-        [Fact(DisplayName = "ClusterSingletonProxy should not look for the singleton on a member that left after its up-number changed")]
-        public async Task Should_find_singleton_When_a_removed_member_had_changed_its_up_number()
+        [Fact(DisplayName = "OldestChangedBuffer should sort a member only by its latest up-number")]
+        public async Task Should_report_next_member_as_oldest_When_the_up_number_of_the_oldest_grows()
+        {
+            var (a, b, c) = (Peer(1, 2), Peer(2, 3), Peer(3, 4));
+            var parent = CreateTestProbe();
+            var buffer = await parent.ChildActorOfAsync(Props.Create(() => new OldestChangedBuffer(string.Empty, false)));
+            buffer.Tell(OldestChangedBuffer.GetNext.Instance);
+            await parent.ExpectMsgAsync<OldestChangedBuffer.InitialOldestState>(Timeout);
+
+            foreach (var member in new[] { b, c, a, a.CopyUp(5) })
+                buffer.Tell(new ClusterEvent.MemberUp(member));
+
+            foreach (var oldest in new[] { b, a, b })
+            {
+                buffer.Tell(OldestChangedBuffer.GetNext.Instance);
+                Assert.Equal(oldest.UniqueAddress, (await parent.ExpectMsgAsync<OldestChangedBuffer.OldestChanged>(Timeout)).NewOldest);
+            }
+        }
+
+        [Theory(DisplayName = "ClusterSingletonProxy should not look for the singleton on a member that left after its up-number changed")]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Should_find_singleton_When_a_removed_member_had_changed_its_up_number(bool upNumberSeenBefore)
         {
             var (a, b, c) = (Peer(1, 5), Peer(2, 3), Peer(3, 4));
             var self = CreateMember(Cluster.Get(Sys).SelfUniqueAddress, 10);
@@ -86,7 +117,8 @@ namespace Akka.Cluster.Tools.Tests.Singleton
             foreach (var member in new[] { b, c, a, self })
                 proxy.Tell(new ClusterEvent.MemberUp(member));
             var changed = a.CopyUp(2);
-            proxy.Tell(new ClusterEvent.MemberUp(changed));
+            if (upNumberSeenBefore)
+                proxy.Tell(new ClusterEvent.MemberUp(changed));
             foreach (var member in new[] { changed, b, c })
                 proxy.Tell(Removed(member));
 
