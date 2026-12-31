@@ -37,6 +37,9 @@ namespace Akka.Cluster.Tools.Tests.Singleton
 
         private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
+        // until a node that leaves or is downed has been removed
+        private static readonly TimeSpan RemovalTimeout = TimeSpan.FromSeconds(30);
+
         private readonly ActorSystem _first;
         private readonly ActorSystem _second;
         private readonly TestProbe _probe;
@@ -55,7 +58,7 @@ namespace Akka.Cluster.Tools.Tests.Singleton
         [InlineData(true)]
         public async Task Should_run_singleton_again_When_it_handed_over_while_Up(bool oldestChangedDuringHandOver)
         {
-            await FormClusterAsync();
+            await FormClusterAsync(_first, _second);
             await ExpectAsync(new Started(AddressOf(_first)));
 
             // the second node turns out to be older, both nodes stay Up
@@ -78,10 +81,9 @@ namespace Akka.Cluster.Tools.Tests.Singleton
             await ExpectAsync(new Started(AddressOf(_second)));
 
             // now the first node is the oldest again, it must ask for the singleton and start it after the other one stopped
-            var removed = older.Copy(MemberStatus.Leaving).Copy(MemberStatus.Exiting).Copy(MemberStatus.Removed);
             foreach (var sys in new[] { _first, _second })
             {
-                TellBuffer(sys, new ClusterEvent.MemberRemoved(removed, MemberStatus.Exiting));
+                TellBuffer(sys, Removed(older));
                 TellBuffer(sys, new ClusterEvent.MemberUp(second));
             }
 
@@ -101,22 +103,11 @@ namespace Akka.Cluster.Tools.Tests.Singleton
         public async Task Should_hand_over_to_current_oldest_When_the_new_oldest_was_replaced()
         {
             // the oldest node: only answers the hand-over messages, and the test decides when it has the singleton
-            var third = ActorSystem.Create(Sys.Name, Sys.Settings.Config);
+            var (third, peer) = CreateThird();
             try
             {
-                InitializeLogger(third);
-                var peer = CreateTestProbe();
-                var peerRef = peer.Ref;
-                third.ActorOf(Props.Create(() => new Forwarder(peerRef)), "echo");
-                Cluster.Get(third).Join(AddressOf(third));
-                await AwaitAssertAsync(() => SelfMember(third).Status.Should().Be(MemberStatus.Up), TimeSpan.FromSeconds(20));
-                await FormClusterAsync(third);
-
-                // the first node takes the singleton
-                TellBuffer(_first, new ClusterEvent.MemberUp(SelfMember(_first).CopyUp(0)));
-                await peer.ExpectMsgAsync<HandOverToMe>(Timeout);
-                peer.Reply(HandOverDone.Instance);
-                await ExpectAsync(new Started(AddressOf(_first)));
+                await FormClusterAsync(third, _first, _second);
+                await StartSingletonOnFirstAsync(peer);
 
                 // It offers the singleton to the second node, which never answers because it isn't the oldest.
                 // The third node is the oldest, and it runs the singleton already.
@@ -133,35 +124,229 @@ namespace Akka.Cluster.Tools.Tests.Singleton
             }
         }
 
-        private async Task FormClusterAsync(ActorSystem? seed = null)
+        [Theory(DisplayName = "ClusterSingletonManager should stop the singleton before the next oldest starts it when the new oldest goes away without taking over")]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Should_stop_singleton_first_When_the_new_oldest_goes_away(bool downed)
         {
-            foreach (var sys in new[] { _first, _second })
+            // the oldest node, it doesn't answer when the singleton is offered to it
+            var (third, peer) = CreateThird();
+            try
             {
-                var probe = _probe.Ref;
-                sys.ActorOf(ClusterSingletonManager.Props(
-                    Props.Create(() => new SlowStoppingSingleton(probe)),
-                    Stop.Instance,
-                    ClusterSingletonManagerSettings.Create(sys)), "echo");
+                await FormClusterAsync(third, _second, _first);
+                var older = new[] { SelfMember(_second), SelfMember(third) };
 
-                Cluster.Get(sys).Join(AddressOf(seed ?? _first));
+                // the first node doesn't see the older nodes, so it starts the singleton
+                foreach (var member in older)
+                    TellBuffer(_first, Removed(member));
+                await peer.ExpectMsgAsync<HandOverToMe>(Timeout);
+                peer.Reply(HandOverDone.Instance);
+                await ExpectAsync(new Started(AddressOf(_first)));
+
+                // now it sees them
+                foreach (var member in Enumerable.Reverse(older))
+                    TellBuffer(_first, new ClusterEvent.MemberUp(member));
+                await peer.ExpectMsgAsync<TakeOverFromMe>(Timeout);
+
+                // The second node is the next oldest, and doesn't know that the first one runs the singleton. It only waits
+                // until the removal margin has passed.
+                if (downed)
+                    Cluster.Get(_second).Down(AddressOf(third));
+                else
+                    Cluster.Get(third).Leave(AddressOf(third));
+
+                await ExpectAsync(new Stopping(AddressOf(_first)), RemovalTimeout);
+                await ExpectAsync(new Stopped(AddressOf(_first), Graceful: true));
+                await ExpectAsync(new Started(AddressOf(_second)));
+            }
+            finally
+            {
+                await ShutdownAsync(third);
+            }
+        }
+
+        [Fact(DisplayName = "ClusterSingletonManager should stop the singleton when a node that it offered the singleton to earlier is removed")]
+        public async Task Should_stop_singleton_When_a_replaced_oldest_is_removed()
+        {
+            // the oldest node, it waits for the second one and doesn't answer the first one
+            var (third, peer) = CreateThird();
+            try
+            {
+                await FormClusterAsync(third, _first, _second);
+                await StartSingletonOnFirstAsync(peer);
+
+                // offered to the second node, then to the third one
+                TellBuffer(_first, new ClusterEvent.MemberUp(SelfMember(_second).CopyUp(-1)));
+                await peer.ExpectMsgAsync<TakeOverFromMe>(TimeSpan.FromSeconds(5));
+
+                Cluster.Get(_first).Down(AddressOf(_second));
+                await ExpectAsync(new Stopping(AddressOf(_first)), RemovalTimeout);
+                await ExpectAsync(new Stopped(AddressOf(_first), Graceful: true));
+            }
+            finally
+            {
+                await ShutdownAsync(third);
+            }
+        }
+
+        [Fact(DisplayName = "ClusterSingletonManager should not confirm a hand-over to a third node while the node it handed over to may run the singleton")]
+        public async Task Should_not_confirm_hand_over_When_another_node_has_the_singleton()
+        {
+            var (third, _) = CreateThird();
+            try
+            {
+                await FormClusterAsync(_first, _second, third);
+                await ExpectAsync(new Started(AddressOf(_first)));
+
+                var older = SelfMember(_second).CopyUp(0);
+                TellBuffer(_first, new ClusterEvent.MemberUp(older));
+                TellBuffer(_second, new ClusterEvent.MemberUp(older));
+                await ExpectAsync(new Stopping(AddressOf(_first)));
+                await ExpectAsync(new Stopped(AddressOf(_first), Graceful: true));
+                await ExpectAsync(new Started(AddressOf(_second)));
+
+                // The third node becomes the oldest. It has not seen that the second one was, so it asks the first one.
+                TellBuffer(_first, new ClusterEvent.MemberUp(SelfMember(third).CopyUp(-1)));
+                var fromThird = CreateTestProbe(third);
+                RequestHandOver(third, fromThird);
+                await fromThird.ExpectNoMsgAsync(TimeSpan.FromSeconds(1));
+
+                // the node that has the singleton can still repeat its request
+                var fromSecond = CreateTestProbe(_second);
+                RequestHandOver(_second, fromSecond);
+                await fromSecond.ExpectMsgAsync<HandOverDone>(Timeout);
+
+                // and the third one gets the confirmation when the second one can't run the singleton any more
+                Cluster.Get(_first).Down(AddressOf(_second));
+                await AwaitAssertAsync(async () =>
+                {
+                    RequestHandOver(third, fromThird);
+                    await fromThird.ExpectMsgAsync<HandOverDone>(TimeSpan.FromSeconds(1));
+                }, RemovalTimeout);
+            }
+            finally
+            {
+                await ShutdownAsync(third);
+            }
+        }
+
+        [Fact(DisplayName = "ClusterSingletonManager should ask the node that became the oldest during its hand-over to another node")]
+        public async Task Should_ask_the_oldest_When_it_changed_during_the_hand_over_to_another_node()
+        {
+            var (third, peer) = CreateThird();
+            try
+            {
+                await FormClusterAsync(_first, _second, third);
+                await ExpectAsync(new Started(AddressOf(_first)));
+
+                // the second node asks for the singleton, and the first one sees at that moment that the third is the oldest
+                var oldest = SelfMember(third).CopyUp(-1);
+                TellBuffer(_second, new ClusterEvent.MemberUp(SelfMember(_second).CopyUp(0)));
+                await ExpectAsync(new Stopping(AddressOf(_first)));
+                TellBuffer(_first, new ClusterEvent.MemberUp(oldest));
+                await ExpectAsync(new Stopped(AddressOf(_first), Graceful: true));
+                await ExpectAsync(new Started(AddressOf(_second)));
+
+                await CreateEventFilter(_first).Info(contains: "Member removed").ExpectOneAsync(RemovalTimeout, () =>
+                {
+                    Cluster.Get(_first).Down(AddressOf(_second));
+                    return Task.CompletedTask;
+                });
+                await _probe.FishForMessageAsync(m => m is Stopped, Timeout);
+
+                // now the first node is the oldest again, but the third one may still have the singleton
+                TellBuffer(_first, Removed(oldest));
+                await peer.ExpectMsgAsync<HandOverToMe>(Timeout);
+                await _probe.ExpectNoMsgAsync(TimeSpan.FromMilliseconds(500));
+                peer.Reply(HandOverDone.Instance);
+                await ExpectAsync(new Started(AddressOf(_first)));
+            }
+            finally
+            {
+                await ShutdownAsync(third);
+            }
+        }
+
+        /// <summary>
+        /// Creates a node where the test plays the singleton manager.
+        /// </summary>
+        private (ActorSystem System, TestProbe Peer) CreateThird()
+        {
+            var third = ActorSystem.Create(Sys.Name, Sys.Settings.Config);
+            InitializeLogger(third);
+            var peer = CreateTestProbe();
+            var peerRef = peer.Ref;
+            third.ActorOf(Props.Create(() => new Forwarder(peerRef)), "echo");
+            return (third, peer);
+        }
+
+        /// <summary>
+        /// The nodes join one after the other, so the first in the list is the oldest.
+        /// </summary>
+        private async Task FormClusterAsync(params ActorSystem[] systems)
+        {
+            foreach (var sys in systems)
+            {
+                var hasManager = sys == _first || sys == _second;
+                var probe = _probe.Ref;
+                var manager = hasManager
+                    ? sys.ActorOf(ClusterSingletonManager.Props(
+                        Props.Create(() => new SlowStoppingSingleton(probe)),
+                        Stop.Instance,
+                        ClusterSingletonManagerSettings.Create(sys).WithRemovalMargin(TimeSpan.FromSeconds(3))), "echo")
+                    : ActorRefs.Nobody;
+
+                Cluster.Get(sys).Join(AddressOf(systems[0]));
                 await AwaitAssertAsync(() => SelfMember(sys).Status.Should().Be(MemberStatus.Up), TimeSpan.FromSeconds(20));
+                if (hasManager)
+                    await AwaitStartedAsync(sys, manager);
             }
 
             await AwaitAssertAsync(() =>
             {
-                foreach (var sys in new[] { _first, _second })
-                    Cluster.Get(sys).State.Members.Count(m => m.Status == MemberStatus.Up).Should().Be(seed == null ? 2 : 3);
+                foreach (var sys in systems)
+                    Cluster.Get(sys).State.Members.Count(m => m.Status == MemberStatus.Up).Should().Be(systems.Length);
             }, TimeSpan.FromSeconds(20));
         }
 
-        private async Task ExpectAsync(object expected)
+        /// <summary>
+        /// Before the manager leaves Start, the initial cluster state would replace the members that the test sends.
+        /// </summary>
+        private async Task AwaitStartedAsync(ActorSystem sys, IActorRef manager)
         {
-            (await _probe.ExpectMsgAsync<object>(Timeout)).Should().Be(expected);
+            await AwaitAssertAsync(async () =>
+            {
+                var probe = CreateTestProbe(sys);
+                manager.Tell(new FSMBase.SubscribeTransitionCallBack(probe.Ref));
+                var current = await probe.ExpectMsgAsync<FSMBase.CurrentState<ClusterSingletonState>>(TimeSpan.FromSeconds(1));
+                manager.Tell(new FSMBase.UnsubscribeTransitionCallBack(probe.Ref));
+                current.State.Should().NotBe(ClusterSingletonState.Start);
+            }, TimeSpan.FromSeconds(20));
+        }
+
+        // the first node thinks that it is the oldest, and the third one lets it start the singleton
+        private async Task StartSingletonOnFirstAsync(TestProbe peer)
+        {
+            TellBuffer(_first, new ClusterEvent.MemberUp(SelfMember(_first).CopyUp(0)));
+            await peer.ExpectMsgAsync<HandOverToMe>(Timeout);
+            peer.Reply(HandOverDone.Instance);
+            await ExpectAsync(new Started(AddressOf(_first)));
+        }
+
+        private void RequestHandOver(ActorSystem from, TestProbe replyTo) =>
+            from.ActorSelection(new RootActorPath(AddressOf(_first)) / "user" / "echo").Tell(HandOverToMe.Instance, replyTo.Ref);
+
+        private async Task ExpectAsync(object expected, TimeSpan? timeout = null)
+        {
+            (await _probe.ExpectMsgAsync<object>(timeout ?? Timeout)).Should().Be(expected);
         }
 
         // the OldestChangedBuffer is the first unnamed child of the singleton manager
         private static void TellBuffer(ActorSystem sys, ClusterEvent.IMemberEvent evt) =>
             sys.ActorSelection("/user/echo/$a").Tell(evt);
+
+        private static ClusterEvent.MemberRemoved Removed(Member member) =>
+            new(member.Copy(MemberStatus.Leaving).Copy(MemberStatus.Exiting).Copy(MemberStatus.Removed), MemberStatus.Exiting);
 
         private static Address AddressOf(ActorSystem sys) => Cluster.Get(sys).SelfAddress;
 
