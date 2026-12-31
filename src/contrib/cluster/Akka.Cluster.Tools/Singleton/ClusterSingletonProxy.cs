@@ -312,20 +312,24 @@ namespace Akka.Cluster.Tools.Singleton
             if (!Equals(before, after)) IdentifySingleton();
         }
 
+        // Must filter by unique address. The set is sorted by up-number, so Remove can miss the entry when that has changed.
+        private ImmutableSortedSet<Member> MembersByAgeWithout(Member member) =>
+            _membersByAge.Where(m => !m.UniqueAddress.Equals(member.UniqueAddress)).ToImmutableSortedSet(_memberAgeComparer);
+
         private void Add(Member member)
         {
             if (MatchingRole(member))
                 TrackChanges(() =>
                 {
-                    _membersByAge = _membersByAge.Remove(member); //replace
-                    _membersByAge = _membersByAge.Add(member);
+                    // replace, it's possible that the upNumber is changed
+                    _membersByAge = MembersByAgeWithout(member).Add(member);
                 });
         }
 
         private void Remove(Member member)
         {
             if (MatchingRole(member))
-                TrackChanges(() => _membersByAge = _membersByAge.Remove(member));
+                TrackChanges(() => _membersByAge = MembersByAgeWithout(member));
         }
 
         private string CreateIdentifyId(int i)

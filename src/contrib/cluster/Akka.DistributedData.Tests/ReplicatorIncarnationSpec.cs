@@ -252,6 +252,50 @@ namespace Akka.DistributedData.Tests
             }
         }
 
+        [Theory(DisplayName = "Should_ReadFromRemainingNodes_When_ARemovedNodeHadChangedItsUpNumber")]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Should_ReadFromRemainingNodes_When_ARemovedNodeHadChangedItsUpNumber(bool upNumberSeenBefore)
+        {
+            // See https://github.com/akkadotnet/akka.net/issues/8585. With prefer-oldest the nodes are sorted by age, and
+            // the up-number of a member can change while a cluster forms. The new one arrives with a MemberUp, or together
+            // with the removal when both changed in one gossip.
+            const string name = "changed-up-number";
+            var peer = CreatePeer();
+            try
+            {
+                var local = await JoinSelfAsync();
+                var remote = await JoinSelfAsync(peer);
+                var localReplica = Sys.ActorOf(Replicator.Props(Settings(Sys).WithPreferOldest(true)), name);
+                var remoteReplica = peer.ActorOf(Replicator.Props(Settings(peer)), name);
+                var probe = CreateTestProbe();
+                probe.Send(remoteReplica, new ClusterEvent.MemberUp(local));
+                probe.Send(remoteReplica, GetReplicaCount.Instance);
+                (await probe.ExpectMsgAsync<ReplicaCount>(ReplyTimeout)).N.Should().Be(2);
+
+                // nothing listens on the addresses of the other nodes
+                Member Other(int port, int upNumber) =>
+                    CreateMember(new UniqueAddress(_restartedAddress.WithPort(port), port), upNumber, MemberStatus.Up);
+                var (a, b, c) = (Other(1, 5), Other(2, 3), Other(3, 4));
+                foreach (var member in new[] { remote, b, c, a })
+                    probe.Send(localReplica, new ClusterEvent.MemberUp(member));
+                var changed = a.CopyUp(2);
+                if (upNumberSeenBefore)
+                    probe.Send(localReplica, new ClusterEvent.MemberUp(changed));
+                foreach (var member in new[] { changed, b, c })
+                    probe.Send(localReplica, new ClusterEvent.MemberRemoved(
+                        member.Copy(MemberStatus.Down).Copy(MemberStatus.Removed), MemberStatus.Down));
+
+                // only the peer is left, and it answers
+                probe.Send(localReplica, Dsl.Get(new GCounterKey(name), new ReadAll(TimeSpan.FromSeconds(1))));
+                await probe.ExpectMsgAsync<NotFound>(ReplyTimeout);
+            }
+            finally
+            {
+                await ShutdownAsync(peer);
+            }
+        }
+
         [Fact(DisplayName = "Should_PruneNodeRemovedBeforeFirstClockTick_When_DisseminationHasCompleted")]
         public async Task Should_PruneNodeRemovedBeforeFirstClockTick_When_DisseminationHasCompleted()
         {
